@@ -1,0 +1,9 @@
+# OpenFOAM case output and generated artifacts
+cfd/
+
+# Logs
+*.log
+log.*
+
+# Mesh/geometry exports
+*.stl
