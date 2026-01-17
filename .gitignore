@@ -1,5 +1,10 @@
 # OpenFOAM case output and generated artifacts
-cfd/
+run_data/
+arteries/generated/
+simplefoam/from_geo/
+simplefoam/constant/triSurface/
+simplefoam/constant/polyMesh/
+simplefoam/[0-9]*/
 
 # Logs
 *.log
