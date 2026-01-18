@@ -15,8 +15,11 @@ Notes:
   - Defaults to ./foam_case if no case_dir is provided.
   - Defaults to 3D meshing; set GMSH_DIM=2 for surface meshes.
   - Set GMSH_LC to pass -setnumber lc (mesh size in the .geo units).
-  - Set EXPORT_CAPS=1 to write per-patch STLs and merge them for repatching.
-  - Set PATCH_CAPS=1 to run surfaceToPatch after import (requires EXPORT_CAPS=1).
+  - By default, exports cap patches and repatches with surfaceToPatch.
+  - Set EXPORT_CAPS=0 to skip per-patch STL export.
+  - Set PATCH_CAPS=0 to skip surfaceToPatch (requires EXPORT_CAPS=1).
+  - Set HONEYBEE_NAMES=0 to keep original patch names (default: 1 for honeybee-style names).
+  - Set RENAME_ALL_TIMES=1 to rename patch names across all time dirs (default: only 0/).
   - Set CHECK_MESH=1 to run checkMesh after import.
 EOF
 }
@@ -55,7 +58,7 @@ fi
 mesh_path="$case_abs/$mesh_name"
 caps_stl=""
 
-if [[ "${EXPORT_CAPS:-0}" == "1" ]]; then
+if [[ "${EXPORT_CAPS:-1}" == "1" ]]; then
   caps_dir="$case_abs/constant/triSurface"
   mkdir -p "$caps_dir"
   caps_stl="$caps_dir/cap_patches.stl"
@@ -106,7 +109,7 @@ gmsh "-${mesh_dim}" "$geo_path" -format msh2 -o "$mesh_path" "${gmsh_args[@]}"
 (
   cd "$case_abs"
   gmshToFoam "$mesh_name"
-  if [[ "${PATCH_CAPS:-0}" == "1" ]]; then
+  if [[ "${PATCH_CAPS:-1}" == "1" ]]; then
     if [[ -z "$caps_stl" ]]; then
       echo "Error: PATCH_CAPS=1 requires EXPORT_CAPS=1." >&2
       exit 1
@@ -124,40 +127,107 @@ gmsh "-${mesh_dim}" "$geo_path" -format msh2 -o "$mesh_path" "${gmsh_args[@]}"
   fi
   boundary_file="$case_abs/constant/polyMesh/boundary"
   if [[ -f "$boundary_file" ]]; then
-    python3 - "$boundary_file" <<'PY'
+    python3 - "$boundary_file" "$case_abs" <<'PY'
+import os
+import re
 import sys
+from pathlib import Path
 
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as f:
+boundary_path = sys.argv[1]
+case_dir = sys.argv[2]
+
+rename_enabled = os.environ.get("HONEYBEE_NAMES", "1") != "0"
+rename_all = os.environ.get("RENAME_ALL_TIMES", "0") == "1"
+
+rename_map = {
+    "Wall": "wall_artery",
+    "MainSplineCap0": "cap_artery_MainSpine_cap_t0",
+    "MainSplineCap1": "cap_artery_MainSpine_cap_t1",
+    "Branch1Cap1": "cap_artery_Branch_01_cap_t1",
+    "Branch2Cap1": "cap_artery_Branch_02_cap_t1",
+    "Branch3Cap1": "cap_artery_Branch_03_cap_t1",
+}
+
+def rename_line(line):
+    if not rename_enabled:
+        return line
+    for old, new in rename_map.items():
+        line = re.sub(rf"\b{re.escape(old)}\b", new, line)
+    return line
+
+def rewrite_file(path):
+    text = path.read_text(encoding="utf-8")
+    updated = rename_line(text)
+    if updated != text:
+        path.write_text(updated, encoding="utf-8")
+
+with open(boundary_path, "r", encoding="utf-8") as f:
     lines = f.read().splitlines()
 
 out = []
-in_wall = False
+in_list = False
+in_patch = False
+current_patch = None
+saw_count = False
 brace_depth = 0
 for line in lines:
+    line = rename_line(line)
     stripped = line.strip()
     if stripped.startswith("location") and "\"1/polyMesh\"" in stripped:
         line = line.replace("\"1/polyMesh\"", "\"constant/polyMesh\"")
         stripped = line.strip()
-    if stripped == "Wall":
-        in_wall = True
-    if in_wall and "{" in stripped:
+    if stripped.isdigit():
+        saw_count = True
+        in_list = False
+        in_patch = False
+        current_patch = None
+    if saw_count and stripped == "(" and not in_list:
+        in_list = True
+        saw_count = False
+        in_patch = False
+        current_patch = None
+    elif stripped == ")" and in_list:
+        in_list = False
+        in_patch = False
+        current_patch = None
+    elif in_list and not in_patch and stripped and stripped not in ("{", "}") and not stripped.isdigit():
+        current_patch = stripped
+    if in_list and current_patch and "{" in stripped:
+        in_patch = True
         brace_depth += stripped.count("{")
-    if in_wall and stripped.startswith("type"):
-        indent = line.split("type")[0]
-        line = f"{indent}type            wall;"
-    if in_wall and stripped.startswith("physicalType"):
-        indent = line.split("physicalType")[0]
-        line = f"{indent}physicalType    wall;"
-    if in_wall and "}" in stripped:
+    if in_patch and current_patch and (current_patch == "Wall" or current_patch.startswith("wall_")):
+        if stripped.startswith("type"):
+            indent = line.split("type")[0]
+            line = f"{indent}type            wall;"
+        if stripped.startswith("physicalType"):
+            indent = line.split("physicalType")[0]
+            line = f"{indent}physicalType    wall;"
+    if in_patch and "}" in stripped:
         brace_depth -= stripped.count("}")
         if brace_depth <= 0:
-            in_wall = False
+            in_patch = False
+            current_patch = None
             brace_depth = 0
     out.append(line)
 
-with open(path, "w", encoding="utf-8") as f:
+with open(boundary_path, "w", encoding="utf-8") as f:
     f.write("\n".join(out) + "\n")
+
+time_dirs = ["0"]
+if rename_all:
+    time_dirs = []
+    for name in os.listdir(case_dir):
+        if re.match(r"^\d+(\.\d+)?$", name):
+            time_dirs.append(name)
+
+for tdir in time_dirs:
+    path = os.path.join(case_dir, tdir)
+    if not os.path.isdir(path):
+        continue
+    for fname in os.listdir(path):
+        fpath = os.path.join(path, fname)
+        if os.path.isfile(fpath):
+            rewrite_file(Path(fpath))
 PY
   fi
   if [[ "${CHECK_MESH:-0}" == "1" ]]; then
